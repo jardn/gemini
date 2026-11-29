@@ -156,7 +156,7 @@ async function handleCompletions (req, apiKey) {
   const response = await fetch(url, {
     method: "POST",
     headers: makeHeaders(apiKey, { "Content-Type": "application/json" }),
-    body: JSON.stringify(await transformRequest(req)), // try
+    body: JSON.stringify(await transformRequest(req, model)), // try
   });
 
   let body = response.body;
@@ -207,7 +207,41 @@ const fieldsMap = {
   frequency_penalty: "frequencyPenalty",
   presence_penalty: "presencePenalty",
 };
-const transformConfig = (req) => {
+// 思考档位映射：Gemini 3 用 thinkingLevel，2.5 用 thinkingBudget，二者不能同时发送。
+const thinkingLevelMap = {
+  none: "minimal", minimal: "minimal", low: "low", medium: "medium",
+  high: "high", xhigh: "xhigh",
+};
+const thinkingBudgetMap = {
+  none: 0, minimal: 1024, low: 1024, medium: 8192, high: 24576,
+};
+const transformThinkingConfig = (req, model) => {
+  const raw = req.reasoning_effort;
+  if (typeof raw !== "string") { return; }
+  const effort = raw.toLowerCase();
+  if (!(effort in thinkingLevelMap)) { return; }
+  const match = /^gemini-(\d+)(?:\.(\d+))?/.exec(model || "");
+  if (!match) { return; }
+  const major = Number(match[1]);
+  const minor = Number(match[2] || 0);
+  const useLevel = major >= 3;
+  if (!useLevel && !(major === 2 && minor >= 5)) { return; }
+  if (effort === "none" && !useLevel) {
+    return { thinkingBudget: 0 };
+  }
+  if (useLevel) {
+    return {
+      thinkingLevel: thinkingLevelMap[effort],
+      includeThoughts: effort !== "none",
+    };
+  }
+  return {
+    thinkingBudget: thinkingBudgetMap[effort],
+    includeThoughts: effort !== "none",
+  };
+};
+
+const transformConfig = (req, model) => {
   let cfg = {};
   //if (typeof req.stop === "string") { req.stop = [req.stop]; } // no need
   for (let key in req) {
@@ -216,6 +250,8 @@ const transformConfig = (req) => {
       cfg[matchedKey] = req[key];
     }
   }
+  const thinkingConfig = transformThinkingConfig(req, model);
+  if (thinkingConfig) { cfg.thinkingConfig = thinkingConfig; }
   if (req.response_format) {
     switch(req.response_format.type) {
       case "json_schema":
@@ -324,10 +360,10 @@ const transformMessages = async (messages) => {
   return { system_instruction, contents };
 };
 
-const transformRequest = async (req) => ({
+const transformRequest = async (req, model) => ({
   ...await transformMessages(req.messages),
   safetySettings,
-  generationConfig: transformConfig(req),
+  generationConfig: transformConfig(req, model),
 });
 
 const generateChatcmplId = () => {
@@ -346,14 +382,30 @@ const reasonsMap = { //https://ai.google.dev/api/rest/v1/GenerateContentResponse
   // :"function_call",
 };
 const SEP = "\n\n|>";
-const transformCandidates = (key, cand) => ({
-  index: cand.index || 0, // 0-index is absent in new -002 models response
-  [key]: {
-    role: "assistant",
-    content: cand.content?.parts.map(p => p.text).join(SEP) },
-  logprobs: null,
-  finish_reason: reasonsMap[cand.finishReason] || cand.finishReason,
-});
+// thought part 是模型的思考摘要，走 reasoning_content；只有签名的空 part 直接跳过。
+const splitParts = (parts) => {
+  const content = [], reasoning = [];
+  for (const part of parts || []) {
+    if (typeof part.text !== "string") { continue; }
+    if (part.thought) {
+      if (part.text) { reasoning.push(part.text); }
+    } else {
+      content.push(part.text);
+    }
+  }
+  return { content: content.join(SEP), reasoning: reasoning.join(SEP) };
+};
+const transformCandidates = (key, cand) => {
+  const { content, reasoning } = splitParts(cand.content?.parts);
+  const message = { role: "assistant", content };
+  if (reasoning) { message.reasoning_content = reasoning; }
+  return {
+    index: cand.index || 0, // 0-index is absent in new -002 models response
+    [key]: message,
+    logprobs: null,
+    finish_reason: reasonsMap[cand.finishReason] || cand.finishReason,
+  };
+};
 const transformCandidatesMessage = transformCandidates.bind(null, "message");
 const transformCandidatesDelta = transformCandidates.bind(null, "delta");
 
