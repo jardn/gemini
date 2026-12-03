@@ -23,6 +23,10 @@ export default {
           assert(request.method === "POST");
           return handleCompletions(await request.json(), apiKey)
             .catch(errHandler);
+        case pathname.endsWith("/responses"):
+          assert(request.method === "POST");
+          return handleResponses(await request.json(), apiKey)
+            .catch(errHandler);
         case pathname.endsWith("/embeddings"):
           assert(request.method === "POST");
           return handleEmbeddings(await request.json(), apiKey)
@@ -360,11 +364,30 @@ const transformMessages = async (messages) => {
   return { system_instruction, contents };
 };
 
-const transformRequest = async (req, model) => ({
-  ...await transformMessages(req.messages),
-  safetySettings,
-  generationConfig: transformConfig(req, model),
-});
+// OpenAI's built-in web_search tool has no direct equivalent in the OpenAI
+// wire format understood by Gemini; Gemini exposes it as native Google Search
+// grounding. Map both current and preview tool names here.
+const transformTools = (tools) => {
+  if (!Array.isArray(tools)) { return; }
+  const result = [];
+  for (const tool of tools) {
+    if (tool?.type === "web_search" || tool?.type === "web_search_preview") {
+      result.push({ google_search: {} });
+    }
+  }
+  return result.length ? result : undefined;
+};
+
+const transformRequest = async (req, model) => {
+  const body = {
+    ...await transformMessages(req.messages),
+    safetySettings,
+    generationConfig: transformConfig(req, model),
+  };
+  const tools = transformTools(req.tools);
+  if (tools) { body.tools = tools; }
+  return body;
+};
 
 const generateChatcmplId = () => {
   const characters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -501,4 +524,202 @@ async function toOpenAiStreamFlush (controller) {
     }
     controller.enqueue("data: [DONE]" + delimiter);
   }
+}
+
+// ---------- Responses API compatibility ----------
+// GoWisp's web-search toggle calls POST /responses with
+// tools: [{ type: "web_search" }]. Gemini implements the same capability as
+// Google Search grounding, so translate the request and the stream back into
+// the Responses API shapes the client expects.
+
+const generateResponseId = () => {
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  return "resp_" + Array.from({ length: 24 }, () =>
+    chars[Math.floor(Math.random() * chars.length)]).join("");
+};
+
+const responsesMessages = (req) => {
+  const messages = [];
+  if (typeof req.instructions === "string" && req.instructions.trim()) {
+    messages.push({ role: "system", content: req.instructions });
+  }
+  const items = typeof req.input === "string"
+    ? [{ role: "user", content: req.input }]
+    : Array.isArray(req.input) ? req.input : [];
+  for (const item of items) {
+    const role = item?.role === "assistant" || item?.role === "model" ? "assistant" : "user";
+    let content = item?.content;
+    if (Array.isArray(content)) {
+      content = content.map(part => (
+        part?.type === "input_text" || part?.type === "output_text"
+          ? { type: "text", text: part.text }
+          : part
+      ));
+    }
+    messages.push({
+      role,
+      content: typeof content === "string" || Array.isArray(content) ? content : "",
+    });
+  }
+  return messages;
+};
+
+const transformAnnotations = (candidate) => (candidate?.groundingMetadata?.groundingChunks || [])
+  .map(chunk => chunk?.web)
+  .filter(Boolean)
+  .map(web => ({ type: "url_citation", url: web.uri, title: web.title || web.uri }));
+
+const buildResponseObject = ({ id, model, content, reasoning, annotations, usage }) => {
+  const suffix = id.startsWith("resp_") ? id.slice(5) : id;
+  const output = [];
+  if (reasoning) {
+    output.push({
+      type: "reasoning",
+      id: "rs_" + suffix,
+      status: "completed",
+      summary: [{ type: "summary_text", text: reasoning }],
+    });
+  }
+  output.push({
+    type: "message",
+    id: "msg_" + suffix,
+    status: "completed",
+    role: "assistant",
+    content: [{ type: "output_text", text: content, annotations: annotations || [] }],
+  });
+  const response = {
+    id,
+    object: "response",
+    created_at: Math.floor(Date.now() / 1000),
+    status: "completed",
+    model,
+    output,
+  };
+  if (usage) {
+    response.usage = {
+      input_tokens: usage.promptTokenCount,
+      output_tokens: usage.candidatesTokenCount,
+      total_tokens: usage.totalTokenCount,
+      output_tokens_details: { reasoning_tokens: usage.thoughtsTokenCount || 0 },
+    };
+  }
+  return response;
+};
+
+const sseEvent = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+
+async function toResponsesStream (chunk, controller) {
+  const line = await chunk;
+  if (!line) { return; }
+  let data;
+  try {
+    data = JSON.parse(line);
+  } catch (err) {
+    console.error(err);
+    return;
+  }
+  const candidate = data.candidates?.[0];
+  const parts = candidate?.content?.parts || [];
+  if (data.usageMetadata) { this.usage = data.usageMetadata; }
+  if (candidate?.groundingMetadata) {
+    this.annotations = transformAnnotations(candidate);
+  }
+  for (const part of parts) {
+    if (typeof part.text !== "string" || !part.text) { continue; }
+    if (part.thought) {
+      this.hasReasoning = true;
+      this.reasoning += part.text;
+      controller.enqueue(sseEvent("response.reasoning_summary_text.delta", {
+        type: "response.reasoning_summary_text.delta",
+        item_id: this.reasoningItemId,
+        output_index: 0,
+        summary_index: 0,
+        delta: part.text,
+      }));
+    } else {
+      this.content += part.text;
+      controller.enqueue(sseEvent("response.output_text.delta", {
+        type: "response.output_text.delta",
+        item_id: this.messageItemId,
+        output_index: this.hasReasoning ? 1 : 0,
+        content_index: 0,
+        delta: part.text,
+      }));
+    }
+  }
+}
+
+async function toResponsesStreamFlush (controller) {
+  controller.enqueue(sseEvent("response.completed", {
+    type: "response.completed",
+    response: buildResponseObject({
+      id: this.id,
+      model: this.model,
+      content: this.content,
+      reasoning: this.reasoning,
+      annotations: this.annotations,
+      usage: this.usage,
+    }),
+  }));
+  controller.enqueue("data: [DONE]" + delimiter);
+}
+
+async function handleResponses (req, apiKey) {
+  let model = DEFAULT_MODEL;
+  const requested = typeof req.model === "string" ? req.model : "";
+  if (requested.startsWith("models/")) {
+    model = requested.substring(7);
+  } else if (requested.startsWith("gemini-") || requested.startsWith("learnlm-")) {
+    model = requested;
+  }
+  const chatReq = {
+    model,
+    messages: responsesMessages(req),
+    stream: !!req.stream,
+    reasoning_effort: typeof req.reasoning?.effort === "string" ? req.reasoning.effort : undefined,
+    max_tokens: req.max_output_tokens,
+    temperature: req.temperature,
+    top_p: req.top_p,
+    tools: req.tools,
+  };
+  const TASK = chatReq.stream ? "streamGenerateContent" : "generateContent";
+  let url = `${BASE_URL}/${API_VERSION}/models/${model}:${TASK}`;
+  if (chatReq.stream) { url += "?alt=sse"; }
+  const response = await fetch(url, {
+    method: "POST",
+    headers: makeHeaders(apiKey, { "Content-Type": "application/json" }),
+    body: JSON.stringify(await transformRequest(chatReq, model)),
+  });
+  let body = response.body;
+  if (response.ok) {
+    const id = generateResponseId();
+    if (chatReq.stream) {
+      body = response.body
+        .pipeThrough(new TextDecoderStream())
+        .pipeThrough(new TransformStream({
+          transform: parseStream,
+          flush: parseStreamFlush,
+          buffer: "",
+        }))
+        .pipeThrough(new TransformStream({
+          transform: toResponsesStream,
+          flush: toResponsesStreamFlush,
+          id, model, content: "", reasoning: "", annotations: [],
+          usage: undefined, hasReasoning: false,
+          reasoningItemId: "rs_" + id.slice(5),
+          messageItemId: "msg_" + id.slice(5),
+        }))
+        .pipeThrough(new TextEncoderStream());
+    } else {
+      const data = JSON.parse(await response.text());
+      const candidate = data.candidates?.[0];
+      const { content, reasoning } = splitParts(candidate?.content?.parts);
+      body = JSON.stringify(buildResponseObject({
+        id, model, content, reasoning,
+        annotations: transformAnnotations(candidate),
+        usage: data.usageMetadata,
+      }), null, "  ");
+    }
+  }
+  return new Response(body, fixCors(response));
 }

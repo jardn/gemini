@@ -11,6 +11,7 @@ export default {
     
     // 添加 API 请求处理
     if (url.pathname.endsWith("/chat/completions") ||
+        url.pathname.endsWith("/responses") ||
         url.pathname.endsWith("/embeddings") ||
         url.pathname.endsWith("/models")) {
       return handleAPIRequest(request, env);
